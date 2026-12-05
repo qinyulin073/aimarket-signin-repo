@@ -27,9 +27,9 @@ GET /api/task-award/sign-status
    └─ 未签到 → POST /api/task-award/sign
                   ├─ 成功 → 通知
                   └─ 被验证码拦（400 / code 40000）
-                        → sign-via-browser.js：注入令牌 + 点真实按钮，
-                          由网站自己过 Cap.js（可见窗口，实测 8~20 秒）
-                        → 结果一律以 sign-status 为准 → 通知
+                         → sign-via-browser.js：注入令牌 + 进 /settings/wallet
+                           点真实按钮，由网站自己过 Cap.js（可见窗口，8~20 秒）
+                         → 结果一律以 sign-status 为准 → 通知
 ```
 
 - 令牌（JWT）有效期 8 小时，每次运行都会自动续
@@ -43,6 +43,12 @@ GET /api/task-award/sign-status
   脚本的做法是自动降级为 `sign-via-browser.js`：打开真实页面、点击真实签到按钮，
   让网站自己的验证流程跑完。**成功与否以 `/api/task-award/sign-status` 为准**
   （解算可能比页面上的提示文字更久，只看网页容易误判成失败）。两个关键设计：
+  - **按页面路径查找按钮**：2026-12-04 平台把签到按钮从首页顶栏挪进了
+    `/settings/wallet` 的“钱包余额”板块，只找首页会一直找不到。现在每个地址都按
+    `/settings/wallet` → `/` 的顺序找（`--path` 可覆盖），首个页面付一次 SPA
+    冷启动，后续猜错的页面只用 10 秒排除，所以按钮再怎么搬家也能自动跟到。
+    顺带查明：签到没有可用的纯 API 捷径——`POST /api/task-award/sign` 无论谁调都被
+    Cap.js 拦（`/api/task-award/tasks` 只能读任务清单，不能签到）。
   - **令牌注入**：把 `config.json` 里的令牌用 CDP 在页面脚本运行前写进
     `localStorage.auth`，所以不依赖“哪个地址恰好还留着浏览器登录态”；注入有主机名
     白名单，绝不会写到统一门户 IdP 等第三方页面上。
@@ -51,9 +57,8 @@ GET /api/task-award/sign-status
     `--disable-blink-features=AutomationControlled` 都无法绕过。以前“先无头 15 秒
     再开窗口”等于每次白烧 22 秒，现在直接开窗口，兜底全程约 **8～20 秒**。
     需要无头做管道测试时，手动加 `--headless`（或 PS 侧 `-Headless`）即可。
-  兜底每一步都会实时写进 `signin.log`（`browser: sign button clicked...`），不再是
-  “憋一分钟才出结果”。
-  “憋一分钟才出结果”。
+  兜底每一步都会实时写进 `signin.log`（`browser: sign button clicked...` 会带上命中的
+  地址与页面路径），不再是“憋一分钟才出结果”。
 
 ## 关于平台访问地址（重要）
 
@@ -144,7 +149,7 @@ GET /api/task-award/sign-status
 | `browser: sign button clicked, waiting for the site captcha` | 已点到签到按钮，验证码正在解 | 正常，等通知 |
 | `browser sign: already signed today.` | 兜底时当天已被签到 | 无 |
 | `"error":"redirected-to-login"` | 平台不认这个令牌（两个地址都被踢回登录页） | 双击 `login-once.cmd` 重新扫码 |
-| `"error":"no-sign-button"` | 页面改版，找不到签到按钮 | 看同一行 `diag.buttons` 的实际按钮文字，据此调整匹配规则 |
+| `"error":"no-sign-button"` | 页面改版，签到按钮所在地址或页面都变了 | 看同一行 `tried`（试过哪些地址+路径）与 `diag.signMentions`（签到文字出现在哪个元素）、`diag.routes`（相关链接指向哪），据此把路径加进 `candidatePaths` |
 | `"error":"captcha-not-solved-in-…s"` | 平台验证未在限时内通过 | 保持窗口打开别手动关；仍失败就稍后手动签到一次 |
 | `… is unreachable and … answers - switched the API address to …` | 平台地址迁移，工具已自动跟随并写回 config.json | 无 |
 

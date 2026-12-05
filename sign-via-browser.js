@@ -202,12 +202,27 @@ const CLICK_SIGN = [
   "(() => {",
   "  const SIGN = /\\u7b7e\\u5230/;",
   "  const DONE = /\\u5df2\\u7b7e\\u5230/;",
-  "  const btns = Array.from(document.querySelectorAll('button'));",
-  "  for (const b of btns) {",
-  "    const label = (b.getAttribute('title') || '') + ' ' + (b.innerText || '');",
-  "    if (SIGN.test(label) && !DONE.test(label) && !b.disabled) { b.click(); return { clicked: true }; }",
-  "    if (DONE.test(label)) return { clicked: false, alreadyOnPage: true };",
+  "  const labelOf = (el) => [el.getAttribute('title'), el.getAttribute('aria-label'), el.innerText].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();",
+  "  const off = (el) => el.disabled === true || el.getAttribute('aria-disabled') === 'true';",
+  "  const els = Array.from(document.querySelectorAll('button, [role=button]'));",
+  // Act first, then conclude: the wallet page shows sign-in state in more than
+  // one place, so a "signed" label seen early must not hide a live button later.
+  "  for (const el of els) {",
+  "    const label = labelOf(el);",
+  "    if (label && SIGN.test(label) && !off(el)) {",
+  "      el.scrollIntoView({ block: 'center' });",
+  "      el.click();",
+  "      return { clicked: true, label: label.slice(0, 48) };",
+  "    }",
   "  }",
+  "  for (const el of els) {",
+  "    const label = labelOf(el);",
+  "    if (label && DONE.test(label)) return { clicked: false, alreadyOnPage: true };",
+  "  }",
+  "  // The wallet section signs in with a real <button>; [role=button] covers a",
+  "  // styled div. Links are deliberately not clicked: a nav entry that mentions",
+  "  // signing in would navigate instead of sign, and the right page is reached",
+  "  // by the path list below rather than by guessing at links.",
   "  return { clicked: false };",
   "})()"
 ].join("\n");
@@ -215,10 +230,25 @@ const CLICK_SIGN = [
 // What the page really shows, so a failed run explains itself in the log.
 const DIAG = [
   "(() => {",
-  "  const btns = Array.from(document.querySelectorAll('button')).map(b => ((b.getAttribute('title') || '') + '|' + (b.innerText || '').trim()).slice(0, 40));",
+  "  const lab = (el) => [el.getAttribute('title'), el.getAttribute('aria-label'), el.innerText].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim().slice(0, 40);",
+  "  const btns = Array.from(document.querySelectorAll('button, [role=button]')).map(b => lab(b)).filter(Boolean).slice(0, 12);",
+  "  // Where is the sign-in control? Any element whose own text mentions it, plus",
+  "  // any route link pointing at it, so a moved button is locatable from the log",
+  "  // alone rather than by hand-driving a browser.",
+  "  const mentions = [];",
+  "  for (const el of Array.from(document.querySelectorAll('*'))) {",
+  "    if (el.childElementCount !== 0) continue;",
+  "    const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();",
+  "    if (/\\u7b7e\\u5230/.test(t)) mentions.push(el.tagName.toLowerCase() + ':' + t.slice(0, 30));",
+  "    if (mentions.length >= 6) break;",
+  "  }",
+  "  const routes = Array.from(document.querySelectorAll('a[href]'))",
+  "    .filter(a => /wallet|points|setting|task/i.test(a.getAttribute('href') || ''))",
+  "    .map(a => a.getAttribute('href') + '=' + (a.innerText || '').trim().slice(0, 16))",
+  "    .slice(0, 8);",
   "  let hasToken = false;",
   "  try { const a = JSON.parse(localStorage.getItem('auth') || '{}'); hasToken = !!(a && a.auth && a.auth.token); } catch (e) {}",
-  "  return { buttons: btns.slice(0, 10), hasToken, href: location.href.slice(0, 90), docTitle: (document.title || '').slice(0, 40) };",
+  "  return { buttons: btns, signMentions: mentions, routes, hasToken, href: location.href.slice(0, 90), docTitle: (document.title || '').slice(0, 40) };",
   "})()"
 ].join("\n");
 
@@ -318,45 +348,69 @@ async function waitJson(url, tries) {
   const siteHost = (() => { try { return new URL(baseUrl).hostname; } catch { return ""; } })();
   await call("Page.addScriptToEvaluateOnNewDocument", { source: injectScript(token, siteHost) });
 
-  // Find the button on one origin and click it, but do NOT wait for the captcha
-  // inside this loop: the solve takes several seconds, so waiting per origin
-  // would multiply a dead wait across both addresses. The first origin whose
-  // page is signed in and whose button we can click wins, and one shared solve
-  // budget is spent from there.
-  async function clickOn(origin) {
-    await call("Page.navigate", { url: origin + "/" });
-    const deadline = Date.now() + clickSec * 1000;
+  // Where the sign-in control lives. On 2026-12-04 the platform moved it off the
+  // home page into the wallet section, which left the old "/" lookup hunting for
+  // a button that no longer exists there. The wallet page is tried first because
+  // that is where it is today, and "/" stays in the list in case it moves back.
+  // Neither guess can be fatal: every path on every origin is tried before the
+  // run gives up.
+  function candidatePaths() {
+    const one = argValue("--path", "");
+    if (one) return [one.startsWith("/") ? one : "/" + one];
+    return ["/settings/wallet", "/"];
+  }
+  const paths = candidatePaths();
+
+  // Look for the button on one origin+path and click it. Do not wait for the
+  // captcha here: the solve takes several seconds, so spending it per page would
+  // multiply a dead wait across every guess. The first page whose button we can
+  // click wins, and one shared solve budget is spent from there.
+  // Every guess after the first gets a smaller budget: only the first navigation
+  // pays for the SPA cold start, so a wrong page can be ruled out in seconds
+  // instead of another full clickSec.
+  async function clickOn(origin, pathName, budgetSec) {
+    const limit = budgetSec || clickSec;
+    await call("Page.navigate", { url: origin + pathName });
+    const deadline = Date.now() + limit * 1000;
     let sawLogin = false;
     while (Date.now() < deadline) {
       await sleep(1500);
       const href = await evalJs("location.href", false);
-      if (typeof href === "string" && /\/login/.test(href)) { sawLogin = true; continue; }
+      // Bounced to /login means the session is not accepted here: no point
+      // polling the rest of the budget on this page.
+      if (typeof href === "string" && /\/login/.test(href)) { sawLogin = true; break; }
       const c = await evalJs(CLICK_SIGN);
       if (c && c.clicked) {
-        log({ progress: "sign button clicked, waiting for the site captcha", origin });
-        return { kind: "clicked", origin };
+        log({ progress: "sign button clicked, waiting for the site captcha", origin, path: pathName, label: c.label });
+        return { kind: "clicked", origin, path: pathName };
       }
       if (c && c.alreadyOnPage) {
         const s = await signState();
-        if (s.ok && s.signed) return { kind: "signed", award: (s.award != null ? Number(s.award) : null), origin, via: "already" };
-        return { kind: "page-signed-server-not", origin, diag: await evalJs(DIAG) };
+        if (s.ok && s.signed) return { kind: "signed", award: (s.award != null ? Number(s.award) : null), origin, path: pathName, via: "already" };
+        return { kind: "page-signed-server-not", origin, path: pathName, diag: await evalJs(DIAG) };
       }
     }
-    return { kind: sawLogin ? "redirected-to-login" : "no-sign-button", origin, diag: await evalJs(DIAG) };
+    return { kind: sawLogin ? "redirected-to-login" : "no-sign-button", origin, path: pathName, diag: await evalJs(DIAG) };
   }
 
   const attempts = [];
   let clicked = null;
   for (const origin of origins) {
-    const a = await clickOn(origin);
-    attempts.push(a);
-    if (a.kind === "signed") {
-      // The page already showed "signed today" and the server agrees: nothing
-      // was earned by this run, so report it as "already" (exit 1), never as a
-      // fresh success.
-      await cleanup(1, { ok: true, already: true, awarded: a.award, balance: await balance(), origin, via: "already", attempts });
+    for (const pathName of paths) {
+      const a = await clickOn(origin, pathName, attempts.length === 0 ? clickSec : Math.min(clickSec, 10));
+      attempts.push({ origin: a.origin, path: a.path, kind: a.kind, diag: a.diag });
+      if (a.kind === "signed") {
+        // The page already showed "signed today" and the server agrees: nothing
+        // was earned by this run, so report it as "already" (exit 1), never as a
+        // fresh success.
+        await cleanup(1, { ok: true, already: true, awarded: a.award, balance: await balance(), origin: a.origin, path: a.path, via: "already", attempts });
+      }
+      if (a.kind === "clicked") { clicked = a; break; }
+      // A login bounce is about the origin, not the page: skip the other paths
+      // there and try the sibling address instead.
+      if (a.kind === "redirected-to-login") break;
     }
-    if (a.kind === "clicked") { clicked = a; break; }
+    if (clicked) break;
   }
 
   if (!clicked) {
@@ -368,8 +422,8 @@ async function waitJson(url, tries) {
       error: attempts.length && attempts.every(a => a.kind === "redirected-to-login") ? "redirected-to-login" : "no-sign-button",
       hint: attempts.length && attempts.every(a => a.kind === "redirected-to-login")
         ? "token rejected by the server - run login-once.cmd and scan the WeCom QR code"
-        : "no sign button on any origin - the page layout may have changed",
-      tried: attempts.map(a => ({ origin: a.origin, kind: a.kind })),
+        : "no sign button on any origin or path - the page layout may have changed (see diag.signMentions for where the text appears)",
+      tried: attempts.map(a => ({ origin: a.origin, path: a.path, kind: a.kind })),
       diag: (attempts[attempts.length - 1] || {}).diag || null
     });
   }

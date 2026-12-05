@@ -48,7 +48,7 @@ function Explain-BrowserError($j) {
   if (-not $j) { return '浏览器兜底无输出（Node 脚本可能没跑起来）' }
   switch ($j.error) {
     'redirected-to-login'        { return '平台不认这个登录令牌，需要重新扫码（双击 login-once.cmd）' }
-    'no-sign-button'             { return '页面上找不到签到按钮，可能是平台改版了' }
+    'no-sign-button'             { return '各地址与页面里都没找到签到按钮，可能签到入口又搬家了（见 tried/diag）' }
     'page-signed-server-not'     { return '页面显示已签到，但服务器说没有，通常稍后会自动一致' }
     'cdp-unreachable'            { return 'Chrome 调试端口没起来，通常是签到专用的浏览器配置被其它窗口占用' }
     'cdp-ws-failed'              { return '连不上 Chrome 的调试接口，重试或重启电脑后再试' }
@@ -406,7 +406,12 @@ function Invoke-BrowserSign {
     try { $j = $line | ConvertFrom-Json } catch { }
     if ($null -eq $j) { Write-Log ('  browser: ' + $line); continue }
     if ($j.progress) {
-      Write-Log ('  browser: ' + $j.progress + $(if ($j.origin) { ' [' + $j.origin + ']' } else { '' }))
+      # Show which address AND which page the click happened on: the sign button
+      # moved to /settings/wallet on 2026-12-04, so the path is part of the story.
+      $where = ''
+      if ($j.origin) { $where += ' [' + $j.origin + $(if ($j.path) { $j.path }) + ']' }
+      if ($j.label) { $where += ' button=' + $j.label }
+      Write-Log ('  browser: ' + $j.progress + $where)
       continue
     }
     if ($null -ne $j.ok) { $json = $j }
@@ -416,7 +421,9 @@ function Invoke-BrowserSign {
   try { $proc.Dispose() } catch { }
 
   if ($json -and $json.ok) {
-    if ($json.origin) { Write-Log ('  browser: signed through ' + $json.origin) }
+    if ($json.origin) {
+      Write-Log ('  browser: signed through ' + $json.origin + $(if ($json.path) { $json.path } else { '/' }))
+    }
     if ($json.already) { return @{ ok = $true; already = $true; awarded = $null; balance = $null } }
     return @{ ok = $true; already = $false; awarded = $json.awarded; balance = $json.balance }
   }
